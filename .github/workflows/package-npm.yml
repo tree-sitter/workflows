@@ -133,7 +133,120 @@ jobs:
           pattern: prebuilds-*
           merge-multiple: true
       - name: Check binaries
-        run: tree prebuilds
+        run: |
+          tree prebuilds
+          node --input-type=commonjs - <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+
+          const ELF_MACHINES = { 3: "ia32", 40: "arm", 62: "x64", 183: "arm64", 243: "riscv64" };
+          const MACHO_CPUS = { 0x01000007: "x64", 0x0100000c: "arm64" };
+          const PE_MACHINES = { 0x014c: "ia32", 0x8664: "x64", 0xaa64: "arm64" };
+          const EXPECTED_FORMAT = { linux: "elf", darwin: "macho", win32: "pe" };
+
+          function inspectBinary(file) {
+            const buf = fs.readFileSync(file);
+            if (buf.length < 64) {
+              throw new Error(`${file}: file too small (${buf.length} bytes)`);
+            }
+
+            if (buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) {
+              const data = buf[5];
+              if (data !== 1 && data !== 2) {
+                throw new Error(`${file}: unsupported ELF endianness ${data}`);
+              }
+              const machine = data === 1 ? buf.readUInt16LE(18) : buf.readUInt16BE(18);
+              return { format: "elf", arches: [ELF_MACHINES[machine] ?? `unknown(0x${machine.toString(16)})`] };
+            }
+
+            const magic = buf.readUInt32BE(0);
+            if (magic === 0xfeedface || magic === 0xfeedfacf) {
+              const cpu = buf.readUInt32BE(4);
+              return { format: "macho", arches: [MACHO_CPUS[cpu] ?? `unknown(0x${cpu.toString(16)})`] };
+            }
+            if (magic === 0xcefaedfe || magic === 0xcffaedfe) {
+              const cpu = buf.readUInt32LE(4);
+              return { format: "macho", arches: [MACHO_CPUS[cpu] ?? `unknown(0x${cpu.toString(16)})`] };
+            }
+            if (magic === 0xcafebabe || magic === 0xcafebabf) {
+              const count = buf.readUInt32BE(4);
+              const stride = magic === 0xcafebabe ? 20 : 32;
+              if (count === 0 || 8 + count * stride > buf.length) {
+                throw new Error(`${file}: invalid Mach-O universal header (nfat_arch=${count})`);
+              }
+              const arches = [];
+              for (let i = 0; i < count; i++) {
+                const cpu = buf.readUInt32BE(8 + i * stride);
+                arches.push(MACHO_CPUS[cpu] ?? `unknown(0x${cpu.toString(16)})`);
+              }
+              return { format: "macho", arches };
+            }
+
+            if (buf[0] === 0x4d && buf[1] === 0x5a) {
+              const peOffset = buf.readUInt32LE(0x3c);
+              if (peOffset + 6 > buf.length || buf.toString("ascii", peOffset, peOffset + 4) !== "PE\0\0") {
+                throw new Error(`${file}: invalid PE header`);
+              }
+              const machine = buf.readUInt16LE(peOffset + 4);
+              return { format: "pe", arches: [PE_MACHINES[machine] ?? `unknown(0x${machine.toString(16)})`] };
+            }
+
+            throw new Error(`${file}: unrecognized binary format (magic=${buf.subarray(0, 4).toString("hex")})`);
+          }
+
+          let checked = 0;
+          let failed = false;
+
+          for (const entry of fs.readdirSync("prebuilds", { withFileTypes: true })) {
+            if (!entry.isDirectory()) continue;
+            const match = entry.name.match(/^([a-z0-9]+)-([a-z0-9+]+)$/);
+            if (!match) {
+              console.error(`ERROR: unexpected prebuilds directory name: ${entry.name}`);
+              failed = true;
+              continue;
+            }
+            const [, platform, archSpec] = match;
+            const expectedFormat = EXPECTED_FORMAT[platform];
+            if (!expectedFormat) {
+              console.error(`ERROR: unsupported platform directory: ${entry.name}`);
+              failed = true;
+              continue;
+            }
+            const expectedArches = [...new Set(archSpec.split("+"))].sort();
+            const dirPath = path.join("prebuilds", entry.name);
+            const nodeFiles = fs.readdirSync(dirPath).filter((f) => f.endsWith(".node"));
+            if (nodeFiles.length === 0) {
+              console.error(`ERROR: no .node binaries found in ${dirPath}`);
+              failed = true;
+              continue;
+            }
+            for (const name of nodeFiles) {
+              const file = path.join(dirPath, name);
+              try {
+                const { format, arches } = inspectBinary(file);
+                const actualArches = [...new Set(arches)].sort();
+                if (format !== expectedFormat || actualArches.join("+") !== expectedArches.join("+")) {
+                  console.error(
+                    `ERROR: ${file}: expected ${expectedFormat}/${expectedArches.join("+")}, got ${format}/${actualArches.join("+")}`,
+                  );
+                  failed = true;
+                } else {
+                  console.log(`OK: ${file} (${format}/${actualArches.join("+")})`);
+                }
+                checked++;
+              } catch (err) {
+                console.error(`ERROR: ${err.message}`);
+                failed = true;
+              }
+            }
+          }
+
+          if (checked === 0) {
+            console.error("ERROR: no .node binaries found under prebuilds/");
+            failed = true;
+          }
+          if (failed) process.exit(1);
+          EOF
       - name: Move Wasm binaries to root
         continue-on-error: true
         run: mv -v prebuilds/*.wasm .
